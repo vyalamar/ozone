@@ -84,6 +84,14 @@ public final class RDBSplitIterator
     if (!hasNext()) {
       throw new NoSuchElementException("No more elements in " + range);
     }
+    return nextUnchecked();
+  }
+
+  /**
+   * Reads the current entry and advances, assuming the caller already verified
+   * {@link #hasNext()}. Avoids a redundant {@code isValid()} JNI call per row.
+   */
+  Table.KeyValue<byte[], byte[]> nextUnchecked() {
     final byte[] key = type.readKey() ? iterator.get().key() : null;
     final byte[] value = type.readValue() ? iterator.get().value() : null;
     final Table.KeyValue<byte[], byte[]> kv = value == null

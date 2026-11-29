@@ -29,6 +29,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
@@ -166,6 +167,58 @@ public class TestRDBParallelScanner {
     return new Collected(r, keys);
   }
 
+  @Test
+  public void testOneLargeSstIsSplitBySize() throws Exception {
+    // One bucket of about 10 MB in a single SST: the SST files give one split, so the scan splits by size.
+    final byte[] value = new byte[512];
+    final Random random = new Random(0);
+    final List<String> expected = new ArrayList<>();
+    for (int i = 0; i < 20_000; i++) {
+      random.nextBytes(value);
+      final byte[] k = key("bkt/", i);
+      table.put(k, value);
+      expected.add(new String(k, UTF_8));
+    }
+    store.flushDB();
+    final Collected c = parallelScan(table, "bkt/".getBytes(UTF_8), 4, null);
+    assertTrue(c.result.getSplits() > 1, "splits=" + c.result.getSplits());
+    assertEquals(expected, c.keys);
+    // computeSplits reports the splits the scan used.
+    assertEquals(c.result.getSplits(), RDBParallelScanner.computeSplits(store.getDb(), table.getColumnFamily(),
+        RDBParallelScanner.prefixRange("bkt/".getBytes(UTF_8)), 4).size());
+  }
+
+  @Test
+  public void testSizeSplitsIgnoreOldVersionsAndTombstones() throws Exception {
+    // Old versions and tombstones in two overlapping L0 files and the memtable count toward approximate sizes, but
+    // the scan must still return each live key exactly once.
+    final byte[] value = new byte[512];
+    final Random random = new Random(0);
+    for (int i = 0; i < 20_000; i++) {
+      random.nextBytes(value);
+      table.put(key("bkt/", i), value);
+    }
+    store.flushDB();
+    for (int i = 0; i < 20_000; i += 2) {
+      random.nextBytes(value);
+      table.put(key("bkt/", i), value);
+    }
+    for (int i = 1; i < 20_000; i += 10) {
+      table.delete(key("bkt/", i));
+    }
+    store.flushDB();
+    for (int i = 3; i < 20_000; i += 10) {
+      table.delete(key("bkt/", i));
+    }
+    final byte[] prefix = "bkt/".getBytes(UTF_8);
+    final List<String> expected = sequentialScan(prefix);
+    assertEquals(16_000, expected.size());
+    final Collected c = parallelScan(table, prefix, 4, null);
+    // The two SST files give at most two splits, fewer than the threads, so the scan splits by size.
+    assertTrue(c.result.getSplits() > 2, "splits=" + c.result.getSplits());
+    assertEquals(expected, c.keys);
+  }
+
   @ParameterizedTest
   @ValueSource(ints = {1, 2, 4, 8})
   public void testParallelEqualsSequential(int threads) throws Exception {
@@ -275,8 +328,7 @@ public class TestRDBParallelScanner {
     final List<String> all = populate("k", 8_000, 8);
     // Pick a prefix whose start key is exactly an SST smallest key.
     final byte[] firstOfSecondSst = key("k", 1_000);
-    final List<KeyRange> splits = RDBParallelScanner.computeSplits(
-        store.getDb(), table.getColumnFamily(),
+    final List<KeyRange> splits = RDBTableSplitter.split(store.getDb().getLiveFilesMetaData(), CF,
         new KeyRange(firstOfSecondSst, null), 100);
     assertTrue(splits.size() > 1);
     assertEquals(new String(firstOfSecondSst, UTF_8),
@@ -285,8 +337,7 @@ public class TestRDBParallelScanner {
     final Collected c = parallelScan(table, null, 8, null);
     assertEquals(all, c.keys);
     // each split iterator respects its bounds
-    for (KeyRange r : RDBParallelScanner.computeSplits(store.getDb(),
-        table.getColumnFamily(), new KeyRange(null, null), 100)) {
+    for (KeyRange r : RDBTableSplitter.split(store.getDb().getLiveFilesMetaData(), CF, new KeyRange(null, null), 100)) {
       try (RDBSplitIterator it = new RDBSplitIterator(store.getDb(),
           table.getColumnFamily(), null, r)) {
         while (it.hasNext()) {
@@ -382,16 +433,17 @@ public class TestRDBParallelScanner {
   @Test
   public void testFailFastAbortDoesNotWaitForSlowFirstSplit() throws Exception {
     populate("k", 8_000, 8);
-    final byte[] slowSplitKey = key("k", 0);
-    final CountDownLatch splitZeroEntered = new CountDownLatch(1);
+    // The first row delivered is slow, whichever split it comes from, so the test does not depend on split order.
+    final AtomicBoolean slowClaimed = new AtomicBoolean();
+    final CountDownLatch slowEntered = new CountDownLatch(1);
     final CountDownLatch failureTriggered = new CountDownLatch(1);
     final IllegalStateException boom = new IllegalStateException("fail-fast");
     final long startNs = System.nanoTime();
 
     final IllegalStateException thrown = assertThrows(IllegalStateException.class,
         () -> table.parallelScan(null, 4, kv -> {
-          if (java.util.Arrays.equals(kv.getKey(), slowSplitKey)) {
-            splitZeroEntered.countDown();
+          if (slowClaimed.compareAndSet(false, true)) {
+            slowEntered.countDown();
             try {
               assertTrue(failureTriggered.await(15, TimeUnit.SECONDS));
             } catch (InterruptedException e) {
@@ -399,7 +451,7 @@ public class TestRDBParallelScanner {
             }
           } else {
             try {
-              assertTrue(splitZeroEntered.await(15, TimeUnit.SECONDS));
+              assertTrue(slowEntered.await(15, TimeUnit.SECONDS));
             } catch (InterruptedException e) {
               Thread.currentThread().interrupt();
             }

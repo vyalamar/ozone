@@ -54,6 +54,7 @@ import org.apache.hadoop.hdds.utils.db.managed.ManagedReadOptions;
 import org.apache.hadoop.hdds.utils.db.managed.ManagedRocksDB;
 import org.apache.hadoop.hdds.utils.db.managed.ManagedRocksIterator;
 import org.apache.hadoop.hdds.utils.db.managed.ManagedRocksObjectUtils;
+import org.apache.hadoop.hdds.utils.db.managed.ManagedSlice;
 import org.apache.hadoop.hdds.utils.db.managed.ManagedSnapshot;
 import org.apache.hadoop.hdds.utils.db.managed.ManagedTransactionLogIterator;
 import org.apache.hadoop.hdds.utils.db.managed.ManagedWriteBatch;
@@ -67,7 +68,9 @@ import org.rocksdb.ColumnFamilyHandle;
 import org.rocksdb.Holder;
 import org.rocksdb.KeyMayExist;
 import org.rocksdb.LiveFileMetaData;
+import org.rocksdb.Range;
 import org.rocksdb.RocksDBException;
+import org.rocksdb.SizeApproximationFlag;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -731,6 +734,28 @@ public final class RocksDatabase implements Closeable {
       closeOnError(e);
       final String message = "multiGet " + keys.size() + " keys from " + family;
       throw toRocksDatabaseException(this, message, e);
+    }
+  }
+
+  /**
+   * @return the approximate size in bytes of each {@code [start, end)} range of the column family, estimated from SST
+   *         index blocks and memtables without reading data; both bounds of every range must be non-null.
+   */
+  public long[] getApproximateSizes(ColumnFamily family, List<KeyRange> ranges) throws RocksDatabaseException {
+    final List<ManagedSlice> slices = new ArrayList<>(2 * ranges.size());
+    try (UncheckedAutoCloseable ignored = acquire()) {
+      final List<Range> rocksRanges = new ArrayList<>(ranges.size());
+      for (KeyRange r : ranges) {
+        final ManagedSlice start = new ManagedSlice(r.getStart());
+        slices.add(start);
+        final ManagedSlice end = new ManagedSlice(r.getEnd());
+        slices.add(end);
+        rocksRanges.add(new Range(start, end));
+      }
+      return db.get().getApproximateSizes(family.getHandle(), rocksRanges,
+          SizeApproximationFlag.INCLUDE_FILES, SizeApproximationFlag.INCLUDE_MEMTABLES);
+    } finally {
+      slices.forEach(ManagedSlice::close);
     }
   }
 
